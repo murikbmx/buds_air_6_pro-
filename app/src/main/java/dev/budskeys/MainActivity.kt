@@ -376,7 +376,7 @@ class MainActivity : Activity() {
         }
         if (sock != null) {
             setStatus("Связь потеряна")
-            runOnUiThread { reconnectBtn.visibility = View.VISIBLE }
+            runOnUiThread { reconnectBtn.visibility = View.VISIBLE; battery.text = "" }
         }
     }
 
@@ -570,7 +570,9 @@ class MainActivity : Activity() {
     @SuppressLint("MissingPermission")
     private fun reconnect() = io.execute {
         closeSocket()
-        runOnUiThread { content.visibility = View.GONE; reconnectBtn.visibility = View.VISIBLE }
+        runOnUiThread { content.visibility = View.GONE; reconnectBtn.visibility = View.VISIBLE; battery.text = "" }
+        val adapter = getSystemService(BluetoothManager::class.java).adapter
+        if (adapter == null || !adapter.isEnabled) return@execute setStatus("Bluetooth выключен — включите его и нажмите «Переподключить»")
         val dev = findBuds() ?: return@execute setStatus("Наушники не найдены среди сопряжённых устройств")
         setStatus("Подключение к ${dev.name}…")
         try {
