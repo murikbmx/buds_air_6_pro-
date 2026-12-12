@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Собственная стилизованная иллюстрация: два наушника-«капельки» с ножками -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="240dp" android:height="150dp"
+    android:viewportWidth="240" android:viewportHeight="150">
+
+    <!-- тень -->
+    <path android:fillColor="#22FFFFFF"
+        android:pathData="M40,140 a80,6 0 1,0 160,0 a80,6 0 1,0 -160,0 z" />
+
+    <!-- левый -->
+    <group android:pivotX="80" android:pivotY="60" android:rotation="-14">
+        <path android:fillColor="#4A4A4A"
+            android:pathData="M72,58 L88,58 L91,128 Q80,138 69,128 Z" />
+        <path android:fillColor="#5E5E5E"
+            android:pathData="M78,60 L84,60 L86,126 Q80,131 76,126 Z" />
+        <path android:fillColor="#3A3A3A"
+            android:pathData="M48,40 a32,28 0 1,0 64,0 a32,28 0 1,0 -64,0 z" />
+        <path android:fillColor="#6B6B6B"
+            android:pathData="M56,36 a24,20 0 1,0 48,0 a24,20 0 1,0 -48,0 z" />
+        <path android:fillColor="#2A2A2A"
+            android:pathData="M42,40 a10,12 0 1,0 20,0 a10,12 0 1,0 -20,0 z" />
+        <path android:fillColor="#FFC107"
+            android:pathData="M86,30 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0 z" />
+    </group>
+
+    <!-- правый -->
+    <group android:pivotX="160" android:pivotY="60" android:rotation="14">
+        <path android:fillColor="#4A4A4A"
+            android:pathData="M152,58 L168,58 L171,128 Q160,138 149,128 Z" />
+        <path android:fillColor="#5E5E5E"
+            android:pathData="M156,60 L162,60 L164,126 Q160,131 154,126 Z" />
+        <path android:fillColor="#3A3A3A"
+            android:pathData="M128,40 a32,28 0 1,0 64,0 a32,28 0 1,0 -64,0 z" />
+        <path android:fillColor="#6B6B6B"
+            android:pathData="M136,36 a24,20 0 1,0 48,0 a24,20 0 1,0 -48,0 z" />
+        <path android:fillColor="#2A2A2A"
+            android:pathData="M178,40 a10,12 0 1,0 20,0 a10,12 0 1,0 -20,0 z" />
+        <path android:fillColor="#FFC107"
+            android:pathData="M146,30 a4,4 0 1,0 8,0 a4,4 0 1,0 -8,0 z" />
+    </group>
+</vector>

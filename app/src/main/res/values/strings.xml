@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="volume_service_desc">Увеличивает шаг громкости, когда её меняют наушники Buds Air6 Pro. Кнопки громкости телефона не затрагиваются.</string>
+</resources>
