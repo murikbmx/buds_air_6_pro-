@@ -8,6 +8,9 @@ import java.io.InputStream
 
 /** Короткая синхронная сессия с наушниками для фоновых задач (плитка, звонки, уведомление). */
 object Buds {
+    /** Окно приложения держит свой канал к наушникам: второе подключение на тот же канал обрывает его. */
+    @Volatile var appOpen = false
+
     const val NOISE_OFF = 8
     const val NOISE_ANC = 1
     const val NOISE_TRANSPARENT = 2

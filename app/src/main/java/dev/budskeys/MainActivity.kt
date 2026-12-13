@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothSocket
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -28,6 +29,7 @@ import android.widget.TextView
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -73,6 +75,7 @@ class MainActivity : Activity() {
         24 to "Звук высокой чёткости (LDAC)", 29 to "Динамичные басы", 6 to "Игровой режим",
         4 to "Пауза при снятии наушника", 17 to "Подключение к двум устройствам",
     )
+    private val FEATURE_LDAC = 24
     private val current = ConcurrentHashMap<Pair<Int, Int>, Int>()
 
     private val accent = Color.parseColor("#FFC107")
@@ -90,6 +93,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Buds.appOpen = true
         window.statusBarColor = Color.BLACK
         val scroll = ScrollView(this).apply { setBackgroundColor(Color.BLACK); fitsSystemWindows = true }
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(24)) }
@@ -138,7 +142,7 @@ class MainActivity : Activity() {
             val v = Switch(this).apply {
                 text = name; textSize = 15f; setTextColor(Color.WHITE)
                 setPadding(0, dp(8), 0, dp(8))
-                setOnCheckedChangeListener { _, on -> if (!switchesUpdating) setFeature(id, on) }
+                setOnCheckedChangeListener { _, on -> if (!switchesUpdating) onSwitch(id, on) }
             }
             switches[id] = v
             sw.addView(v)
@@ -246,6 +250,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        Buds.appOpen = false
         closeSocket()
         io.shutdownNow()
     }
@@ -474,8 +479,82 @@ class MainActivity : Activity() {
     }
 
     private fun setFeature(id: Int, on: Boolean) = io.execute {
-        if (!ok(request(0x03, 0x04, byteArrayOf(id.toByte(), if (on) 1 else 0)))) setStatus("Не удалось переключить")
+        val r = request(0x03, 0x04, byteArrayOf(id.toByte(), if (on) 1 else 0))
+        if (id == FEATURE_LDAC) return@execute restoreLink() // ответ может не успеть прийти до разрыва
+        if (!ok(r)) setStatus("Не удалось переключить")
         readFeatures()
+    }
+
+    /**
+     * После смены кодека (LDAC) наушники сами рвут соединение и ждут, что телефон подключится заново.
+     * Android сам этого не делает, поэтому стучимся к ним: RFCOMM-подключение поднимает ACL-связь,
+     * наушники в ответ восстанавливают звук; дополнительно просим подключить A2DP/гарнитуру.
+     */
+    @SuppressLint("MissingPermission")
+    private fun restoreLink() {
+        setStatus("Наушники перезапускают соединение…")
+        runOnUiThread { content.visibility = View.GONE }
+        closeSocket()
+        val dev = findBuds() ?: return setStatus("Наушники не найдены среди сопряжённых устройств")
+        Thread.sleep(3000) // дать наушникам отключиться и перезапуститься
+        val until = System.currentTimeMillis() + 45_000
+        while (System.currentTimeMillis() < until) {
+            setStatus("Переподключение к ${dev.name}…")
+            connectProfiles(dev)
+            try {
+                val m = dev.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+                val c = m.invoke(dev, 12) as BluetoothSocket
+                try { c.connect() } finally { try { c.close() } catch (_: Exception) {} }
+                Thread.sleep(2500) // связь есть — даём наушникам поднять профили
+                connectProfiles(dev)
+                return reconnect()
+            } catch (_: Exception) {
+                Thread.sleep(2000)
+            }
+        }
+        setStatus("Наушники не переподключились. Положите их в кейс, закройте и откройте крышку.")
+    }
+
+    /** Просит систему подключить звук и гарнитуру (скрытый API; где он закрыт — просто ничего не делает). */
+    @SuppressLint("MissingPermission")
+    private fun connectProfiles(dev: BluetoothDevice) {
+        val adapter = getSystemService(BluetoothManager::class.java).adapter ?: return
+        for (profile in intArrayOf(BluetoothProfile.A2DP, BluetoothProfile.HEADSET)) {
+            val latch = CountDownLatch(1)
+            var proxy: BluetoothProfile? = null
+            val listener = object : BluetoothProfile.ServiceListener {
+                override fun onServiceConnected(p: Int, px: BluetoothProfile) { proxy = px; latch.countDown() }
+                override fun onServiceDisconnected(p: Int) {}
+            }
+            if (!adapter.getProfileProxy(this, listener, profile)) continue
+            latch.await(2, TimeUnit.SECONDS)
+            val px = proxy ?: continue
+            try {
+                if (px.getConnectionState(dev) == BluetoothProfile.STATE_DISCONNECTED) {
+                    px.javaClass.getMethod("connect", BluetoothDevice::class.java).invoke(px, dev)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                adapter.closeProfileProxy(profile, px)
+            }
+        }
+    }
+
+    private fun onSwitch(id: Int, on: Boolean) {
+        if (id != FEATURE_LDAC) return setFeature(id, on)
+        AlertDialog.Builder(this)
+            .setTitle(if (on) "Включить LDAC" else "Выключить LDAC")
+            .setMessage("Наушники на несколько секунд отключатся и подключатся заново.")
+            .setPositiveButton("Продолжить") { _, _ -> setFeature(id, on) }
+            .setNegativeButton("Отмена") { _, _ -> revertSwitch(id, on) }
+            .setOnCancelListener { revertSwitch(id, on) }
+            .show()
+    }
+
+    private fun revertSwitch(id: Int, on: Boolean) {
+        switchesUpdating = true
+        switches[id]?.isChecked = !on
+        switchesUpdating = false
     }
 
     private fun showBass(v: Int) = runOnUiThread {

@@ -21,6 +21,7 @@ class ConnectReceiver : BroadcastReceiver() {
         if (!(dev.name ?: "").contains("Buds Air6", true)) return
         val prefs = context.getSharedPreferences("buds", Context.MODE_PRIVATE)
         if (!prefs.getBoolean(PREF_ENABLED, true)) return
+        if (Buds.appOpen) return // приложение открыто и само показывает заряд
         val pending = goAsync()
         thread {
             try {
