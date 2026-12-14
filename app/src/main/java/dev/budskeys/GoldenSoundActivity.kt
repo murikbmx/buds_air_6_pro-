@@ -34,6 +34,7 @@ import kotlin.random.Random
  *   0e/04 03 n {УХО ЧАСТОТА dB}… UID32 ИМЯ   записать профиль
  *   15/04 03 LEN16le DATA UID32              записать данные сканирования
  *   03/04 0b 01         включить профиль (функция 11)
+ *   05/04 01            проверка прилегания; через ~5 с событие 04: {УХО 1 Л / 2 П, 1 хорошо / 0 не идеально}…
  *   событие 08 02|04 S: 5 наушник не в ухе, 6 в ухе, 8 шумно, 9 тихо, 1/3 играет звук, 2/4 нет, 7 прервано
  */
 class GoldenSoundActivity : Activity() {
@@ -52,6 +53,9 @@ class GoldenSoundActivity : Activity() {
     @Volatile private var running = false
     @Volatile private var earScan: ByteArray? = null
     @Volatile private var scanLatch: CountDownLatch? = null
+    @Volatile private var fitResult: ByteArray? = null
+    @Volatile private var fitLatch: CountDownLatch? = null
+    @Volatile private var fitting = false
     private var uid = 0
     private var task = 0
     private var level = DEFAULT_INDEX
@@ -71,6 +75,13 @@ class GoldenSoundActivity : Activity() {
     private lateinit var prevBtn: Button
     private lateinit var nextBtn: Button
     private lateinit var mainBtn: Button
+    private lateinit var fitBtn: Button
+    private lateinit var fitBox: LinearLayout
+    private lateinit var fitHead: TextView
+    private lateinit var fitNote: TextView
+    private lateinit var fitView: FitView
+    private lateinit var fitAgain: Button
+    private lateinit var fitClose: Button
 
     private var noisy = false
     private var notWorn = false
@@ -138,6 +149,28 @@ class GoldenSoundActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(-2, dp(44)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(16) }
         }
         root.addView(mainBtn)
+        fitBtn = pill("Проверить прилегание") { startFit() }.apply {
+            layoutParams = LinearLayout.LayoutParams(-2, dp(44)).apply { gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(12) }
+        }
+        root.addView(fitBtn)
+
+        fitBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = GradientDrawable().apply { setColor(card); cornerRadius = dp(18).toFloat() }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
+            visibility = View.GONE
+        }
+        fitHead = text("", 20f, bold = true).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        fitNote = text("", 14f, color = Color.LTGRAY).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        fitView = FitView(this).apply { layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) } }
+        fitBox.addView(fitHead); fitBox.addView(fitNote); fitBox.addView(fitView)
+        val fitNav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0) }
+        fitClose = pill("Готово") { closeFit() }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(8) } }
+        fitAgain = pill("Повторить") { startFit() }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f) }
+        fitNav.addView(fitClose); fitNav.addView(fitAgain)
+        fitBox.addView(fitNav)
+        root.addView(fitBox)
 
         setContentView(scroll)
         showIntro()
@@ -170,11 +203,86 @@ class GoldenSoundActivity : Activity() {
         testBox.visibility = View.GONE
         mainBtn.text = "Начать"; mainBtn.visibility = View.VISIBLE; mainBtn.isEnabled = true
         mainBtn.setOnClickListener { start() }
+        fitBtn.visibility = View.VISIBLE; fitBtn.isEnabled = true
+        fitBox.visibility = View.GONE
         warn.visibility = View.GONE
     }
 
+    // ---------- Проверка прилегания ----------
+
+    private fun startFit() {
+        if (running || fitting) return
+        fitting = true
+        runOnUiThread {
+            title.text = "Проверка прилегания"; info.text = ""
+            mainBtn.visibility = View.GONE; fitBtn.visibility = View.GONE; warn.visibility = View.GONE
+            fitBox.visibility = View.VISIBLE
+            fitHead.text = "Подключение…"; fitNote.text = "Наденьте оба наушника."
+            fitAgain.isEnabled = false; fitClose.isEnabled = false
+            fitAgain.alpha = 0.4f; fitClose.alpha = 0.4f
+            fitView.idle()
+        }
+        io.execute { runFit() }
+    }
+
+    private fun runFit() {
+        val l = link ?: connect()?.also { link = it }
+        if (l == null) return fitFail("Не удалось подключиться к наушникам. Они вне кейса? realme Link закрыт?")
+        l.request(0x00, 0x01) // приветствие
+        fitResult = null
+        val latch = CountDownLatch(1).also { fitLatch = it }
+        runOnUiThread {
+            fitHead.text = "Идёт проверка"
+            fitNote.text = "Сидите тихо: наушники проигрывают тестовый звук и слушают его внутренним микрофоном."
+            fitView.testing()
+        }
+        if (!ok(l.request(0x05, 0x04, byteArrayOf(1)))) return fitFail("Наушники не начали проверку. Оба наушника в ушах?")
+        latch.await(15, TimeUnit.SECONDS)
+        val r = fitResult ?: return fitFail("Наушники не прислали результат.")
+        val res = mutableMapOf<Int, Int>()
+        var i = 1
+        while (i + 1 < r.size) { res[r[i].toInt()] = r[i + 1].toInt(); i += 2 }
+        val bad = listOf(1 to "левого", 2 to "правого").filter { res[it.first] == 0 }.map { it.second }
+        val (head, note) = when {
+            bad.isNotEmpty() -> "Поправьте наушник" to
+                "Измените положение ${bad.joinToString(" и ")} наушника или поставьте амбушюры другого размера, затем проверьте ещё раз."
+            res[1] == 1 && res[2] == 1 -> "Идеальное прилегание!" to "Оба наушника плотно закрывают ушной канал."
+            else -> "Проверка завершена" to ""
+        }
+        fitting = false
+        closeLink()
+        runOnUiThread {
+            fitHead.text = head; fitNote.text = note
+            fitView.result(res[1], res[2])
+            fitButtons()
+        }
+    }
+
+    private fun fitFail(msg: String) {
+        fitting = false
+        closeLink()
+        runOnUiThread {
+            fitHead.text = "Не получилось"; fitNote.text = msg
+            fitView.idle()
+            fitButtons()
+        }
+    }
+
+    private fun fitButtons() {
+        fitAgain.isEnabled = true; fitClose.isEnabled = true
+        fitAgain.alpha = 1f; fitClose.alpha = 1f
+    }
+
+    private fun closeFit() {
+        fitBox.visibility = View.GONE
+        fitView.idle()
+        showIntro()
+    }
+
     private fun start() {
+        if (fitting) return
         mainBtn.visibility = View.GONE
+        fitBtn.visibility = View.GONE
         running = true
         noisy = false; notWorn = false; audio = false
         task = 0; level = DEFAULT_INDEX
@@ -287,6 +395,7 @@ class GoldenSoundActivity : Activity() {
             warn.visibility = View.GONE
             mainBtn.text = "Закрыть"; mainBtn.visibility = View.VISIBLE
             mainBtn.setOnClickListener { finish() }
+            fitBtn.visibility = View.GONE
         }
     }
 
@@ -319,6 +428,7 @@ class GoldenSoundActivity : Activity() {
 
     private fun onEvent(p: ByteArray) {
         when (p[0].toInt()) {
+            0x04 -> if (fitting) { fitResult = p; fitLatch?.countDown() }
             0x0e -> if (p.size >= 4) {
                 val len = (p[2].toInt() and 0xff) or ((p[3].toInt() and 0xff) shl 8)
                 if (p.size >= 4 + len) { earScan = p.copyOfRange(4, 4 + len); scanLatch?.countDown() }

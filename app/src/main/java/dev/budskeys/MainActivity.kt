@@ -42,7 +42,7 @@ import kotlin.concurrent.thread
  *   06/01 заряд   → 00 n {id, %}…  (1 Л, 2 П, 3 кейс; бит 0x80 = заряжается)
  *   0c/01 01 01   → 00 01 01 режим (1 выкл, 2 прозрачность; шумодав: 4 лёгкий, 16 средний, 8 максимум, 32 умный)
  *   04/04 01 01 X → установить режим
- *   0f/01         → 00 пресет эквалайзера (0..3); 06/04 X → установить
+ *   0f/01         → 00 пресет эквалайзера (0 оригинальный звук, 1 глубокие басы, 2 серенада, 3 чистые басы); 06/04 X → установить
  *   08/01 список  → 00 n {сторона, 01, жест, функция}…;  01/04 01 сторона 01 жест функция → назначить
  */
 class MainActivity : Activity() {
@@ -73,6 +73,17 @@ class MainActivity : Activity() {
     @Volatile private var noiseMode = -1
     @Volatile private var smartLevel = -1
     private val eqButtons = mutableMapOf<Int, Button>()
+    private val customButtons = mutableMapOf<Int, Button>()
+    private lateinit var customBox: LinearLayout
+    @Volatile private var customEqs = listOf<CustomEq>()
+    @Volatile private var eqCode = -1
+
+    /**
+     * Пользовательский эквалайзер. Запись: [активен] MIN MAX ID LEN ИМЯ(UTF-8) N {ЧАСТОТА16le УСИЛЕНИЕ}…
+     * 22/01 → 00 n записей; 18/04 ОП MIN MAX ID LEN ИМЯ N полосы (ОП 1 создать (ID 0) → 00 ID, 2 изменить, 3 удалить).
+     * Выбор — 06/04 ID, как у встроенных пресетов. Уведомления: 04/05 ID — текущий, 06/05 n записей — список.
+     */
+    data class CustomEq(val id: Int, val active: Boolean, val min: Int, val max: Int, val name: String, val bands: List<Pair<Int, Int>>)
     private val gestureSpinners = mutableMapOf<Pair<Int, Int>, Spinner>()
     private val switches = mutableMapOf<Int, Switch>()
     private var switchesUpdating = false
@@ -102,7 +113,8 @@ class MainActivity : Activity() {
     )
     private val gestures = listOf(1 to "Одно касание", 2 to "Двойное касание", 3 to "Тройное касание", 4 to "Удержание")
     private val noiseModes = listOf(Buds.NOISE_ANC to "Шумоподавление", Buds.NOISE_OFF to "Выкл", Buds.NOISE_TRANSPARENT to "Прозрачность")
-    private val eqPresets = listOf(0 to "Баланс", 1 to "Глубокие басы", 2 to "Чёткий", 3 to "Чистые басы")
+    /** Звуковые эффекты — названия, коды и порядок как в realme Link. */
+    private val eqPresets = listOf(2 to "Серенада", 0 to "Оригинальный звук", 3 to "Чистые басы", 1 to "Глубокие басы")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -153,6 +165,10 @@ class MainActivity : Activity() {
         val eqRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         eqRows.addView(segmented(eqPresets.take(2), eqButtons) { setEq(it) })
         eqRows.addView(segmented(eqPresets.drop(2), eqButtons) { setEq(it) })
+        eqRows.addView(text("Настраиваемый", 13f, color = Color.GRAY).apply { setPadding(0, dp(10), 0, dp(2)) })
+        customBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        eqRows.addView(customBox)
+        eqRows.addView(pill("+  Новый эквалайзер") { editCustomEq(null) })
         content.addView(section("Эквалайзер", eqRows))
 
         // Переключатели
@@ -390,34 +406,63 @@ class MainActivity : Activity() {
     }
 
     /** Отправляет кадр и ждёт ответ (payload без заголовка) или null. Вызывать только из io. */
-    private fun request(cmd: Int, type: Int, payload: ByteArray = ByteArray(0)): ByteArray? {
+    /** replyCmd — команда ответа, если наушники отвечают не той же (на 06/04 приходит 0f/81). */
+    private fun request(cmd: Int, type: Int, payload: ByteArray = ByteArray(0), replyCmd: Int = cmd): ByteArray? {
         val o = out ?: return null
         val (s, f) = frame(cmd, type, payload)
         val q = LinkedBlockingQueue<ByteArray>()
-        waiters[(cmd shl 8) or s] = q
+        waiters[(replyCmd shl 8) or s] = q
         return try {
             o.write(f); o.flush()
             q.poll(2, TimeUnit.SECONDS)
         } catch (e: Exception) {
             null
         } finally {
-            waiters.remove((cmd shl 8) or s)
+            waiters.remove((replyCmd shl 8) or s)
         }
     }
 
-    private fun readerLoop(input: InputStream) {
-        val buf = java.io.ByteArrayOutputStream()
+    /**
+     * Кадр: aa LEN(varint) CTRL 00 [номер части] пакет. Длинные пакеты (список эквалайзеров и т. п.)
+     * приходят с двухбайтной длиной или частями: младшие 2 бита CTRL — 0 целый, 1 первый, 2 средний, 3 последний.
+     */
+    private fun readerLoop(raw: InputStream) {
+        val input = java.io.BufferedInputStream(raw)
+        val multi = java.io.ByteArrayOutputStream()
         try {
             while (true) {
                 val b = input.read()
                 if (b < 0) break
-                if (buf.size() == 0 && b != 0xaa) continue
-                buf.write(b)
-                val a = buf.toByteArray()
-                if (a.size >= 2 && a.size == 2 + (a[1].toInt() and 0xff)) {
-                    buf.reset()
-                    handleFrame(a)
+                if (b != 0xaa) continue
+                var len = 0
+                var shift = 0
+                while (true) {
+                    val c = input.read()
+                    if (c < 0) throw java.io.EOFException()
+                    len = len or ((c and 0x7f) shl shift)
+                    if (c and 0x80 == 0) break
+                    shift += 7
                 }
+                if (len < 2 || len > 4096) continue
+                val body = ByteArray(len)
+                var got = 0
+                while (got < len) {
+                    val n = input.read(body, got, len - got)
+                    if (n < 0) throw java.io.EOFException()
+                    got += n
+                }
+                val part = body[0].toInt() and 3
+                val pkt = when (part) {
+                    0 -> body.copyOfRange(2, len)
+                    else -> {
+                        if (len < 3) continue
+                        if (part == 1) multi.reset()
+                        multi.write(body, 3, len - 3)
+                        if (part != 3) continue
+                        multi.toByteArray().also { multi.reset() }
+                    }
+                }
+                handleFrame(byteArrayOf(0xaa.toByte(), 0, 0, 0) + pkt)
             }
         } catch (_: Exception) {
         }
@@ -433,6 +478,13 @@ class MainActivity : Activity() {
         val type = f[5].toInt() and 0xff
         val s = f[6].toInt() and 0xff
         val payload = f.copyOfRange(9, f.size)
+        if (type == 0x05) { // наушники сообщили об изменении эквалайзера (например, из другого приложения)
+            when (cmd) {
+                0x04 -> if (payload.isNotEmpty()) showEq(payload[0].toInt() and 0xff)
+                0x06 -> showCustomEqs(parseCustomEqs(payload, 0))
+            }
+            return
+        }
         if (type == 0x02) { // уведомление от наушников (04/02): первый байт — номер события
             // Разбираем сразу, без повторных запросов: на запрос режима наушники отвечают
             // ещё одним уведомлением, и запрос из уведомления зацикливается.
@@ -480,7 +532,143 @@ class MainActivity : Activity() {
 
     private fun readEq() {
         val p = request(0x0f, 0x01) ?: return
-        if (p.size >= 2) highlight(eqButtons, p[1].toInt() and 0xff)
+        if (p.size >= 2) showEq(p[1].toInt() and 0xff)
+    }
+
+    private fun showEq(code: Int) {
+        eqCode = code
+        highlight(eqButtons, code)
+        highlight(customButtons, code)
+    }
+
+    private fun readCustomEqs() {
+        val p = request(0x22, 0x01) ?: return
+        if (p.isNotEmpty() && p[0].toInt() == 0) showCustomEqs(parseCustomEqs(p, 1))
+    }
+
+    /** p[from] = число записей, дальше записи. */
+    private fun parseCustomEqs(p: ByteArray, from: Int): List<CustomEq> {
+        val res = mutableListOf<CustomEq>()
+        if (p.size <= from) return res
+        val n = p[from].toInt() and 0xff
+        var o = from + 1
+        try {
+            repeat(n) {
+                val active = p[o].toInt() == 1
+                val min = p[o + 1].toInt(); val max = p[o + 2].toInt()
+                val id = p[o + 3].toInt() and 0xff
+                val nl = p[o + 4].toInt() and 0xff
+                val name = String(p, o + 5, nl, Charsets.UTF_8)
+                o += 5 + nl
+                val nb = p[o].toInt() and 0xff; o++
+                val bands = (0 until nb).map {
+                    val f = (p[o].toInt() and 0xff) or ((p[o + 1].toInt() and 0xff) shl 8)
+                    val g = p[o + 2].toInt()
+                    o += 3
+                    f to g
+                }
+                res += CustomEq(id, active, min, max, name, bands)
+            }
+        } catch (_: IndexOutOfBoundsException) {
+        }
+        return res
+    }
+
+    private fun showCustomEqs(list: List<CustomEq>) = runOnUiThread {
+        customEqs = list
+        customBox.removeAllViews()
+        customButtons.clear()
+        for (eq in list) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val b = Button(this).apply {
+                text = eq.name.ifBlank { "Без названия" }; isAllCaps = false; textSize = 15f
+                maxLines = 1; isSingleLine = true
+                minHeight = 0; minimumHeight = 0
+                layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4); topMargin = dp(3); bottomMargin = dp(3) }
+                setOnClickListener { setEq(eq.id) }
+            }
+            customButtons[eq.id] = b
+            row.addView(b)
+            row.addView(Button(this).apply {
+                text = "✎"; textSize = 18f; setTextColor(Color.WHITE)
+                minHeight = 0; minimumHeight = 0; minWidth = 0; minimumWidth = 0
+                background = GradientDrawable().apply { setColor(Color.parseColor("#333333")); cornerRadius = dp(10).toFloat() }
+                layoutParams = LinearLayout.LayoutParams(dp(56), dp(48)).apply { topMargin = dp(3); bottomMargin = dp(3) }
+                setOnClickListener { editCustomEq(eq) }
+            })
+            customBox.addView(row)
+        }
+        highlight(customButtons, eqCode)
+        if (list.any { it.active }) showEq(list.first { it.active }.id)
+    }
+
+    /** Пакет 18/04: ОП MIN MAX ID LEN ИМЯ N {ЧАСТОТА16le УСИЛЕНИЕ}… */
+    private fun customEqPacket(op: Int, eq: CustomEq): ByteArray {
+        var name = eq.name.toByteArray(Charsets.UTF_8)
+        if (name.size > 20) { // не больше 20 байт, не разрезая символ
+            var cut = 20
+            while (cut > 0 && (name[cut].toInt() and 0xc0) == 0x80) cut--
+            name = name.copyOf(cut)
+        }
+        val o = java.io.ByteArrayOutputStream()
+        o.write(op); o.write(eq.min and 0xff); o.write(eq.max and 0xff); o.write(eq.id)
+        o.write(name.size); o.write(name)
+        o.write(eq.bands.size)
+        for ((f, g) in eq.bands) { o.write(f and 0xff); o.write(f shr 8); o.write(g and 0xff) }
+        return o.toByteArray()
+    }
+
+    private fun sendCustomEq(op: Int, eq: CustomEq, then: (() -> Unit)? = null) = io.execute {
+        val r = request(0x18, 0x04, customEqPacket(op, eq))
+        if (!ok(r)) setStatus("Наушники не приняли эквалайзер")
+        readEq(); readCustomEqs()
+        then?.let { runOnUiThread(it) }
+    }
+
+    private val DEFAULT_BANDS = listOf(100, 170, 400, 4300, 9500, 12000)
+
+    private fun editCustomEq(src: CustomEq?) {
+        var eq = src ?: CustomEq(0, false, -6, 6, "Мой эквалайзер", DEFAULT_BANDS.map { it to 0 })
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0) }
+        val name = android.widget.EditText(this).apply {
+            setText(eq.name); setSingleLine()
+            filters = arrayOf(android.text.InputFilter.LengthFilter(20))
+        }
+        box.addView(name)
+        val gains = eq.bands.map { it.second }.toIntArray()
+        eq.bands.forEachIndexed { i, (f, _) ->
+            val label = text("", 14f, color = Color.LTGRAY)
+            fun show() { label.text = (if (f >= 1000) "${f / 1000.0} кГц".replace(".0 ", " ") else "$f Гц") + ":  " + (if (gains[i] > 0) "+${gains[i]}" else "${gains[i]}") + " дБ" }
+            show()
+            box.addView(label)
+            box.addView(SeekBar(this).apply {
+                max = eq.max - eq.min; progress = gains[i] - eq.min
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(b: SeekBar?, p: Int, fromUser: Boolean) { gains[i] = eq.min + p; show() }
+                    override fun onStartTrackingTouch(b: SeekBar?) {}
+                    override fun onStopTrackingTouch(b: SeekBar?) {
+                        // как в realme Link: изменения сохранённого эквалайзера слышны сразу
+                        if (eq.id != 0) sendCustomEq(2, eq.copy(name = eq.name, bands = eq.bands.mapIndexed { k, (ff, _) -> ff to gains[k] }))
+                    }
+                })
+            })
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(if (src == null) "Новый эквалайзер" else "Эквалайзер")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Сохранить") { _, _ ->
+                eq = eq.copy(name = name.text.toString().trim().ifEmpty { "Мой эквалайзер" },
+                    bands = eq.bands.mapIndexed { k, (ff, _) -> ff to gains[k] })
+                sendCustomEq(if (eq.id == 0) 1 else 2, eq)
+            }
+            .setNegativeButton("Отмена") { _, _ -> if (src != null) sendCustomEq(2, src) }
+            .setOnCancelListener { if (src != null) sendCustomEq(2, src) }
+        if (src != null) dlg.setNeutralButton("Удалить") { _, _ ->
+            AlertDialog.Builder(this).setMessage("Удалить «${src.name}»?")
+                .setPositiveButton("Удалить") { _, _ -> sendCustomEq(3, src) }
+                .setNegativeButton("Отмена", null).show()
+        }
+        dlg.show()
     }
 
     private fun readGestures() {
@@ -697,7 +885,7 @@ class MainActivity : Activity() {
     }
 
     private fun setEq(preset: Int) = io.execute {
-        if (ok(request(0x06, 0x04, byteArrayOf(preset.toByte())))) highlight(eqButtons, preset)
+        if (ok(request(0x06, 0x04, byteArrayOf(preset.toByte()), replyCmd = 0x0f))) showEq(preset)
         else { setStatus("Не удалось сменить эквалайзер"); readEq() }
     }
 
@@ -746,7 +934,7 @@ class MainActivity : Activity() {
             sock = ss; out = ss.outputStream
             thread(isDaemon = true) { readerLoop(ss.inputStream) }
             request(0x00, 0x01) // приветствие
-            readBattery(); readNoise(); readEq(); readFeatures(); readBass(); readGestures()
+            readBattery(); readNoise(); readEq(); readCustomEqs(); readFeatures(); readBass(); readGestures()
             setStatus("Подключено")
             runOnUiThread { content.visibility = View.VISIBLE; reconnectBtn.visibility = View.GONE }
         } catch (e: Exception) {
