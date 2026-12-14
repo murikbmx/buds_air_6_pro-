@@ -6,7 +6,7 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import kotlin.concurrent.thread
 
-/** Плитка в шторке: переключает шумоподавление по кругу Выкл → Шумодав → Прозрачность. */
+/** Плитка в шторке: переключает шумоподавление по кругу Шумоподавление (последний выбранный уровень) → Выкл → Прозрачность. */
 class NoiseTileService : TileService() {
 
     private val prefs get() = getSharedPreferences("buds", Context.MODE_PRIVATE)
@@ -20,9 +20,17 @@ class NoiseTileService : TileService() {
         thread {
             var shown: Int? = null
             val ok = Buds.session(this) { s ->
-                val cur = s.noise() ?: return@session
-                val next = Buds.NOISE_CYCLE[(Buds.NOISE_CYCLE.indexOf(cur) + 1) % Buds.NOISE_CYCLE.size]
-                val r = s.setNoise(next)
+                val raw = s.noise() ?: return@session
+                val cur = if (Buds.isAnc(raw)) Buds.NOISE_ANC else raw
+                fun after(m: Int) = Buds.NOISE_CYCLE[(Buds.NOISE_CYCLE.indexOf(m) + 1) % Buds.NOISE_CYCLE.size]
+                fun send(m: Int) = s.setNoise(if (m == Buds.NOISE_ANC) Buds.ancLevel(this) else m)
+                var next = after(cur)
+                var r = send(next)
+                if (next == Buds.NOISE_ANC && r?.firstOrNull()?.toInt() == Buds.ERR_NOT_WORN) {
+                    // шумодав работает, только когда надеты оба наушника: идём дальше по кругу
+                    next = after(next)
+                    r = if (next == cur) byteArrayOf(0) else send(next)
+                }
                 shown = if (r != null && r.isNotEmpty() && r[0].toInt() == 0) next else cur
             }
             val mode = shown

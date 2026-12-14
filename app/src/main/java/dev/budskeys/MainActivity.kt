@@ -40,7 +40,7 @@ import kotlin.concurrent.thread
  * Протокол (RFCOMM канал 12): aa LEN 00 00 CMD TYPE SEQ PLEN_lo PLEN_hi PAYLOAD; LEN = 7 + |payload|.
  * TYPE: 01 запрос, 81 ответ, 04 установка, 84 подтверждение, 02 уведомление.
  *   06/01 заряд   → 00 n {id, %}…  (1 Л, 2 П, 3 кейс; бит 0x80 = заряжается)
- *   0c/01 01 01   → 00 01 01 режим (1 шумоподавление, 2 прозрачность, 8 выкл)
+ *   0c/01 01 01   → 00 01 01 режим (1 выкл, 2 прозрачность; шумодав: 4 лёгкий, 16 средний, 8 максимум, 32 умный)
  *   04/04 01 01 X → установить режим
  *   0f/01         → 00 пресет эквалайзера (0..3); 06/04 X → установить
  *   08/01 список  → 00 n {сторона, 01, жест, функция}…;  01/04 01 сторона 01 жест функция → назначить
@@ -66,16 +66,28 @@ class MainActivity : Activity() {
     private lateinit var volServiceBtn: Button
     private lateinit var content: LinearLayout
     private val noiseButtons = mutableMapOf<Int, Button>()
+    private val ancButtons = mutableMapOf<Int, Button>()
+    private lateinit var ancBox: LinearLayout
+    private lateinit var transparentBox: LinearLayout
+    private lateinit var smartText: TextView
+    @Volatile private var noiseMode = -1
+    @Volatile private var smartLevel = -1
     private val eqButtons = mutableMapOf<Int, Button>()
     private val gestureSpinners = mutableMapOf<Pair<Int, Int>, Spinner>()
     private val switches = mutableMapOf<Int, Switch>()
     private var switchesUpdating = false
+    private val FEATURE_WIND = 26
+    private val FEATURE_PERSONAL_ANC = 12
+    private val FEATURE_VOICE = 9
     // Переключатели: номер функции в протоколе → название (0d/01 чтение, 03/04 установка)
     private val features = listOf(
         24 to "Звук высокой чёткости (LDAC)", 29 to "Динамичные басы", 6 to "Игровой режим",
         4 to "Пауза при снятии наушника", 17 to "Подключение к двум устройствам",
         GoldenSoundActivity.FEATURE_GOLDEN to "Золотой профиль звука",
+        FEATURE_WIND to "Подавление шума ветра", FEATURE_PERSONAL_ANC to "Персональное шумоподавление",
+        FEATURE_VOICE to "Выделять голоса",
     )
+    private val noiseFeatures get() = setOf(GoldenSoundActivity.FEATURE_GOLDEN, FEATURE_WIND, FEATURE_PERSONAL_ANC, FEATURE_VOICE)
     private val FEATURE_LDAC = 24
     private val current = ConcurrentHashMap<Pair<Int, Int>, Int>()
 
@@ -89,7 +101,7 @@ class MainActivity : Activity() {
         0x11 to "Игровой режим",
     )
     private val gestures = listOf(1 to "Одно касание", 2 to "Двойное касание", 3 to "Тройное касание", 4 to "Удержание")
-    private val noiseModes = listOf(8 to "Выкл", 1 to "Шумодав", 2 to "Прозрачность")
+    private val noiseModes = listOf(Buds.NOISE_ANC to "Шумоподавление", Buds.NOISE_OFF to "Выкл", Buds.NOISE_TRANSPARENT to "Прозрачность")
     private val eqPresets = listOf(0 to "Баланс", 1 to "Глубокие басы", 2 to "Чёткий", 3 to "Чистые басы")
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -128,8 +140,14 @@ class MainActivity : Activity() {
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         root.addView(content)
 
-        // Шумоподавление
-        content.addView(section("Шумоподавление", segmented(noiseModes, noiseButtons) { setNoise(it) }))
+        // Шумоподавление (содержимое добавляется ниже, когда готовы переключатели)
+        val noiseBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        noiseBody.addView(segmented(noiseModes, noiseButtons) { setNoise(if (it == Buds.NOISE_ANC) Buds.ancLevel(this) else it) })
+        // «Шумоподавление» длиннее остальных: даём ему больше места
+        for ((code, w) in listOf(Buds.NOISE_ANC to 1.45f, Buds.NOISE_OFF to 0.7f, Buds.NOISE_TRANSPARENT to 1.25f)) {
+            (noiseButtons[code]?.layoutParams as? LinearLayout.LayoutParams)?.weight = w
+        }
+        content.addView(section("Шумоподавление", noiseBody))
 
         // Эквалайзер
         val eqRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -144,7 +162,23 @@ class MainActivity : Activity() {
                 setPadding(0, dp(8), 0, dp(8))
                 setOnCheckedChangeListener { _, on -> if (!switchesUpdating) onSwitch(id, on) }
             }.also { switches[id] = it }
-        for ((id, name) in features) if (id != GoldenSoundActivity.FEATURE_GOLDEN) sw.addView(featureSwitch(id, name))
+        for ((id, name) in features) if (id !in noiseFeatures) sw.addView(featureSwitch(id, name))
+
+        ancBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        ancBox.addView(text("Сила шумоподавления", 13f, color = Color.LTGRAY).apply { setPadding(0, dp(8), 0, 0) })
+        ancBox.addView(segmented(Buds.ANC_LEVELS, ancButtons) { setNoise(it) })
+        smartText = text("", 13f, color = accent).apply { visibility = View.GONE }
+        ancBox.addView(smartText)
+        ancBox.addView(text("Лёгкий — для тихих мест, средний — для улиц и магазинов, максимум — для самолётов и поездов, " +
+            "умный — подстраивается под окружение сам.", 12f, color = Color.GRAY))
+        ancBox.addView(featureSwitch(FEATURE_WIND, "Подавление шума ветра"))
+        ancBox.addView(featureSwitch(FEATURE_PERSONAL_ANC, "Персональное шумоподавление"))
+        ancBox.addView(text("Работает, только когда надеты оба наушника.", 12f, color = Color.GRAY))
+        noiseBody.addView(ancBox)
+        transparentBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        transparentBox.addView(featureSwitch(FEATURE_VOICE, "Выделять голоса"))
+        transparentBox.addView(text("Приглушает окружающие звуки и делает голоса разборчивее.", 12f, color = Color.GRAY))
+        noiseBody.addView(transparentBox)
         bassLabel = text("Сила динамичных басов", 14f, color = Color.LTGRAY)
         bassBar = SeekBar(this).apply {
             max = 10
@@ -399,13 +433,15 @@ class MainActivity : Activity() {
         val type = f[5].toInt() and 0xff
         val s = f[6].toInt() and 0xff
         val payload = f.copyOfRange(9, f.size)
-        if (type == 0x02) { // уведомление от наушников: обновим, что изменилось
-            io.execute {
-                when (cmd) {
-                    0x06 -> readBattery()
-                    0x04 -> readNoise()
-                    0x01, 0x08 -> readGestures()
-                    0x03 -> readFeatures()
+        if (type == 0x02) { // уведомление от наушников (04/02): первый байт — номер события
+            // Разбираем сразу, без повторных запросов: на запрос режима наушники отвечают
+            // ещё одним уведомлением, и запрос из уведомления зацикливается.
+            if (cmd != 0x04 || payload.isEmpty()) return
+            when (payload[0].toInt()) {
+                0x01 -> showBattery(payload) // 01 n {id, %}…
+                0x03 -> if (payload.size >= 4) when (payload[1].toInt()) {
+                    0x01 -> showNoise(payload[3].toInt() and 0xff) // 03 01 01 режим
+                    0x04 -> showSmartLevel(payload[3].toInt() and 0xff) // 03 04 01 уровень, выбранный «умным»
                 }
             }
             return
@@ -416,7 +452,11 @@ class MainActivity : Activity() {
     // ---------- Commands ----------
 
     private fun readBattery() {
-        val p = request(0x06, 0x01) ?: return
+        showBattery(request(0x06, 0x01) ?: return)
+    }
+
+    /** p: [статус или номер события] n {id, %}… */
+    private fun showBattery(p: ByteArray) {
         if (p.size < 2) return
         val parts = mutableListOf<String>()
         val n = p[1].toInt() and 0xff
@@ -435,11 +475,7 @@ class MainActivity : Activity() {
 
     private fun readNoise() {
         val p = request(0x0c, 0x01, byteArrayOf(1, 1)) ?: return
-        if (p.size >= 4) {
-            val m = p[3].toInt() and 0xff
-            highlight(noiseButtons, m)
-            getSharedPreferences("buds", MODE_PRIVATE).edit().putInt(NoiseTileService.PREF_LAST, m).apply()
-        }
+        if (p.size >= 4) showNoise(p[3].toInt() and 0xff)
     }
 
     private fun readEq() {
@@ -620,11 +656,44 @@ class MainActivity : Activity() {
     private fun ok(p: ByteArray?) = p != null && p.isNotEmpty() && p[0].toInt() == 0
 
     private fun setNoise(mode: Int) = io.execute {
-        if (ok(request(0x04, 0x04, byteArrayOf(1, 1, mode.toByte())))) {
-            highlight(noiseButtons, mode)
-            getSharedPreferences("buds", MODE_PRIVATE).edit().putInt(NoiseTileService.PREF_LAST, mode).apply()
+        val r = request(0x04, 0x04, byteArrayOf(1, 1, mode.toByte()))
+        if (ok(r)) {
+            showNoise(mode)
+            setStatus("Подключено")
+        } else {
+            setStatus(when {
+                r?.firstOrNull()?.toInt() == Buds.ERR_NOT_WORN -> "Шумоподавление работает, только когда надеты оба наушника"
+                Buds.isAnc(mode) && r != null -> "Наушники не поддерживают этот уровень шумоподавления"
+                else -> "Не удалось переключить шумоподавление"
+            })
+            readNoise()
         }
-        else { setStatus("Не удалось переключить шумоподавление"); readNoise() }
+    }
+
+    private fun showNoise(m: Int) {
+        val prefs = getSharedPreferences("buds", MODE_PRIVATE).edit().putInt(NoiseTileService.PREF_LAST, m)
+        if (Buds.isAnc(m)) prefs.putInt(Buds.PREF_ANC_LEVEL, m)
+        prefs.apply()
+        highlight(noiseButtons, if (Buds.isAnc(m)) Buds.NOISE_ANC else m)
+        highlight(ancButtons, m)
+        noiseMode = m
+        updateSmartText()
+        runOnUiThread {
+            ancBox.visibility = if (Buds.isAnc(m)) View.VISIBLE else View.GONE
+            transparentBox.visibility = if (m == Buds.NOISE_TRANSPARENT) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun showSmartLevel(level: Int) {
+        smartLevel = level
+        updateSmartText()
+    }
+
+    private fun updateSmartText() = runOnUiThread {
+        val name = Buds.ANC_LEVELS.firstOrNull { it.first == smartLevel && it.first != 32 }?.second
+        val show = noiseMode == 32 && name != null
+        smartText.text = if (show) "Умный режим сейчас выбрал: ${name!!.lowercase()}" else ""
+        smartText.visibility = if (show) View.VISIBLE else View.GONE
     }
 
     private fun setEq(preset: Int) = io.execute {

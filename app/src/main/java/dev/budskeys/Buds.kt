@@ -11,13 +11,24 @@ object Buds {
     /** Окно приложения держит свой канал к наушникам: второе подключение на тот же канал обрывает его. */
     @Volatile var appOpen = false
 
-    const val NOISE_OFF = 8
-    const val NOISE_ANC = 1
+    // Режимы шумоподавления (как в realme Link): 1 выкл, 2 прозрачность,
+    // шумодав — одним из уровней: 4 умеренный, 16 средний, 8 глубокий, 32 умный.
+    const val NOISE_OFF = 1
     const val NOISE_TRANSPARENT = 2
-    val NOISE_CYCLE = listOf(NOISE_OFF, NOISE_ANC, NOISE_TRANSPARENT)
+    const val NOISE_ANC = 8
+    val ANC_LEVELS = listOf(4 to "Лёгкий", 16 to "Средний", 8 to "Максимум", 32 to "Умный")
+    val NOISE_CYCLE = listOf(NOISE_ANC, NOISE_OFF, NOISE_TRANSPARENT)
+    /** Ответ на включение шумодава, когда надеты не оба наушника. */
+    const val ERR_NOT_WORN = 0x0e
+    /** Последний выбранный уровень шумодава. */
+    const val PREF_ANC_LEVEL = "anc_level"
 
-    fun noiseName(mode: Int) = when (mode) {
-        NOISE_ANC -> "Шумодав"; NOISE_TRANSPARENT -> "Прозрачность"; NOISE_OFF -> "Выкл"; else -> "?"
+    fun isAnc(mode: Int) = ANC_LEVELS.any { it.first == mode }
+    fun ancLevel(context: Context) =
+        context.getSharedPreferences("buds", Context.MODE_PRIVATE).getInt(PREF_ANC_LEVEL, NOISE_ANC)
+
+    fun noiseName(mode: Int) = when {
+        isAnc(mode) -> "Шумодав"; mode == NOISE_TRANSPARENT -> "Прозрачность"; mode == NOISE_OFF -> "Выкл"; else -> "?"
     }
 
     data class Battery(val left: Int?, val right: Int?, val case: Int?, val charging: Set<Int>) {

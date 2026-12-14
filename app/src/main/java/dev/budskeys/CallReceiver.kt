@@ -31,7 +31,7 @@ class CallReceiver : BroadcastReceiver() {
                             Buds.session(context) { s ->
                                 val cur = s.noise() ?: return@session
                                 prefs.edit().putInt(PREF_SAVED, cur).apply()
-                                if (cur != Buds.NOISE_ANC) s.setNoise(Buds.NOISE_ANC)
+                                if (!Buds.isAnc(cur)) s.setNoise(Buds.ancLevel(context))
                             }
                         }
                     }
@@ -39,7 +39,7 @@ class CallReceiver : BroadcastReceiver() {
                         val saved = prefs.getInt(PREF_SAVED, -1)
                         if (saved != -1) {
                             prefs.edit().putInt(PREF_SAVED, -1).apply()
-                            if (saved != Buds.NOISE_ANC) Buds.session(context) { it.setNoise(saved) }
+                            if (!Buds.isAnc(saved)) Buds.session(context) { it.setNoise(saved) }
                         }
                     }
                 }
