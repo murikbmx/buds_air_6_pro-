@@ -65,6 +65,10 @@ class MainActivity : Activity() {
     private lateinit var volServiceText: TextView
     private lateinit var volServiceBtn: Button
     private lateinit var content: LinearLayout
+    private lateinit var updateBtn: Button
+    private lateinit var updateText: TextView
+    private var release: Updater.Release? = null
+    @Volatile private var updating = false
     private val noiseButtons = mutableMapOf<Int, Button>()
     private val ancButtons = mutableMapOf<Int, Button>()
     private lateinit var ancBox: LinearLayout
@@ -136,6 +140,11 @@ class MainActivity : Activity() {
             setOnClickListener { reconnect() }
         }
         root.addView(reconnectBtn)
+        updateBtn = pill("⬇  Обновить приложение") { startUpdate() }.apply {
+            visibility = View.GONE
+            (layoutParams as LinearLayout.LayoutParams).gravity = Gravity.CENTER_HORIZONTAL
+        }
+        root.addView(updateBtn)
 
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         root.addView(content)
@@ -238,6 +247,9 @@ class MainActivity : Activity() {
         })
         findBtn = pill("🔊  Найти наушники") { toggleFind() }
         other.addView(findBtn)
+        updateText = text("Версия ${Updater.currentVersion(this)}", 13f, color = Color.LTGRAY).apply { setPadding(0, dp(12), 0, 0) }
+        other.addView(updateText)
+        other.addView(pill("Проверить обновления") { checkUpdate(force = true) })
         content.addView(section("Другое", other))
 
         // Жесты
@@ -270,6 +282,60 @@ class MainActivity : Activity() {
 
         if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+        checkUpdate(force = false)
+    }
+
+    // ---------- Обновление приложения ----------
+
+    private fun checkUpdate(force: Boolean) {
+        if (force) updateText.text = "Проверяю обновления…"
+        thread(isDaemon = true) {
+            val r = try { Updater.check(this, force) } catch (e: Exception) {
+                runOnUiThread { updateText.text = "Версия ${Updater.currentVersion(this)} · не удалось проверить: ${e.message}" }
+                return@thread
+            }
+            release = r
+            runOnUiThread {
+                val cur = Updater.currentVersion(this)
+                if (r != null) {
+                    updateBtn.text = "⬇  Обновить до ${r.version}"
+                    updateBtn.visibility = View.VISIBLE
+                    updateText.text = "Версия $cur · доступна ${r.version}"
+                } else {
+                    updateBtn.visibility = View.GONE
+                    updateText.text = "Версия $cur" + if (force) " · это последняя версия" else ""
+                }
+            }
+        }
+    }
+
+    private fun startUpdate() {
+        val r = release ?: return
+        if (updating) return
+        if (!packageManager.canRequestPackageInstalls()) {
+            AlertDialog.Builder(this)
+                .setTitle("Нужно разрешение")
+                .setMessage("Разрешите этому приложению устанавливать приложения, вернитесь и нажмите «Обновить» ещё раз.")
+                .setPositiveButton("Открыть настройки") { _, _ ->
+                    startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.parse("package:$packageName")))
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+            return
+        }
+        updating = true
+        updateBtn.isEnabled = false
+        thread(isDaemon = true) {
+            try {
+                Updater.install(this, r) { p -> runOnUiThread { updateBtn.text = "Скачиваю… $p%" } }
+                runOnUiThread { updateBtn.text = "Подтвердите установку" }
+            } catch (e: Exception) {
+                runOnUiThread { updateBtn.text = "⬇  Обновить до ${r.version}"; setStatus("Не удалось скачать обновление: ${e.message}") }
+            } finally {
+                updating = false
+                runOnUiThread { updateBtn.isEnabled = true }
+            }
         }
     }
 
