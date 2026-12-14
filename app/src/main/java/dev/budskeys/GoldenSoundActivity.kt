@@ -176,13 +176,25 @@ class GoldenSoundActivity : Activity() {
         showIntro()
     }
 
+    /**
+     * Остановить проверку надо здесь, а не в onStop: главный экран в своём onResume (он идёт
+     * раньше нашего onStop) сразу занимает канал RFCOMM, и наше соединение рвётся — «стоп»
+     * до наушников уже не доходит. Поэтому отправляем его сейчас и ждём (недолго).
+     */
+    override fun onPause() {
+        super.onPause()
+        if (running) {
+            running = false
+            val done = CountDownLatch(1)
+            io.execute { stopDetection(); closeLink(); done.countDown() }
+            done.await(1500, TimeUnit.MILLISECONDS)
+            showIntro("Проверка прервана: приложение было свёрнуто. Начните заново.")
+        }
+    }
+
     override fun onStop() {
         super.onStop()
-        if (running) {
-            io.execute { stopDetection(); closeLink() }
-            running = false
-            showIntro("Проверка прервана: приложение было свёрнуто. Начните заново.")
-        } else io.execute { closeLink() }
+        io.execute { closeLink() }
     }
 
     override fun onDestroy() {
