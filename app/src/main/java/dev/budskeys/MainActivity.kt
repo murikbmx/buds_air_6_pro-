@@ -74,6 +74,7 @@ class MainActivity : Activity() {
     private val features = listOf(
         24 to "Звук высокой чёткости (LDAC)", 29 to "Динамичные басы", 6 to "Игровой режим",
         4 to "Пауза при снятии наушника", 17 to "Подключение к двум устройствам",
+        GoldenSoundActivity.FEATURE_GOLDEN to "Золотой профиль звука",
     )
     private val FEATURE_LDAC = 24
     private val current = ConcurrentHashMap<Pair<Int, Int>, Int>()
@@ -138,15 +139,12 @@ class MainActivity : Activity() {
 
         // Переключатели
         val sw = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        for ((id, name) in features) {
-            val v = Switch(this).apply {
+        fun featureSwitch(id: Int, name: String) = Switch(this).apply {
                 text = name; textSize = 15f; setTextColor(Color.WHITE)
                 setPadding(0, dp(8), 0, dp(8))
                 setOnCheckedChangeListener { _, on -> if (!switchesUpdating) onSwitch(id, on) }
-            }
-            switches[id] = v
-            sw.addView(v)
-        }
+            }.also { switches[id] = it }
+        for ((id, name) in features) if (id != GoldenSoundActivity.FEATURE_GOLDEN) sw.addView(featureSwitch(id, name))
         bassLabel = text("Сила динамичных басов", 14f, color = Color.LTGRAY)
         bassBar = SeekBar(this).apply {
             max = 10
@@ -159,6 +157,16 @@ class MainActivity : Activity() {
         sw.addView(bassLabel)
         sw.addView(bassBar)
         content.addView(section("Звук и прочее", sw))
+
+        // Золотой профиль звука
+        val golden = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        golden.addView(featureSwitch(GoldenSoundActivity.FEATURE_GOLDEN, "Включён"))
+        golden.addView(text("Звук, подстроенный под ваши ушные каналы и слух. Профиль создаётся проверкой слуха " +
+            "и хранится в наушниках.", 13f, color = Color.LTGRAY))
+        golden.addView(pill("Пройти проверку слуха") {
+            startActivity(Intent(this, GoldenSoundActivity::class.java))
+        })
+        content.addView(section("Золотой профиль звука", golden))
 
         // Шаг громкости с наушников
         val prefsV = getSharedPreferences("buds", MODE_PRIVATE)
